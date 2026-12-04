@@ -4084,6 +4084,84 @@ MESSAGE
     },
   },
   {
+    name: '257 syntax: prefixed names allow consecutive internal dots and escaped final dots',
+    run() {
+      const { triples } = parseN3Text(String.raw`
+@prefix : <http://example.org/> .
+@prefix a..b: <http://example.org/other/> .
+:s..2 :p..2 :o..2.
+a..b:s :p :o\..
+`);
+      assert.deepEqual(triples.map(({ s, p, o }) => [s.value, p.value, o.value]), [
+        [EX + 's..2', EX + 'p..2', EX + 'o..2'],
+        [EX + 'other/s', EX + 'p', EX + 'o.'],
+      ]);
+      for (const object of [':..o.', ':o..']) {
+        assert.throws(() => parseN3Text(`@prefix : <${EX}> .\n:s :p ${object}`), { name: 'N3SyntaxError' });
+      }
+    },
+  },
+  {
+    name: '258 syntax: compact prefixed resource paths expand in either direction',
+    run() {
+      const fam = 'http://www.daml.example.org/2001/03/fam#';
+      const baseIri = 'https://w3c.github.io/N3/tests/N3Tests/cwm_syntax/path1.n3';
+      const ns = new URL('foo.n3#', baseIri).href;
+      const input = `@prefix fam: <${fam}> .\n@prefix : <foo.n3#> .\n`;
+      const { triples } = parseN3Text(input + ':albert!fam:mother fam:sister :auntieAnne .', { baseIri });
+      assert.equal(triples.length, 2);
+      const [step, statement] = triples;
+      assert.deepEqual([step.s.value, step.p.value], [ns + 'albert', fam + 'mother']);
+      assert.equal(step.o.blankNodeKind, 'unlabeled');
+      assert.equal(statement.s.label, step.o.label);
+      assert.deepEqual([statement.p.value, statement.o.value], [fam + 'sister', ns + 'auntieAnne']);
+
+      const reverse = parseN3Text(input + ':alice :knows :bob^fam:father.', { baseIri }).triples;
+      assert.equal(reverse.length, 2);
+      assert.equal(reverse[0].s.blankNodeKind, 'unlabeled');
+      assert.deepEqual([reverse[0].p.value, reverse[0].o.value], [fam + 'father', ns + 'bob']);
+      assert.equal(reverse[1].o.label, reverse[0].s.label);
+
+      const escaped = parseN3Text(input + String.raw`:alice :label :a\!b .`, { baseIri }).triples;
+      assert.equal(escaped.length, 1);
+      assert.equal(escaped[0].o.value, ns + 'a!b');
+    },
+  },
+  {
+    name: '259 syntax: path steps mint fresh blank nodes alongside source labels',
+    run() {
+      const { triples } = parseN3Text(`@prefix : <${EX}> .\n:s!:p!:q :r _:b1 .`);
+      assert.equal(triples.length, 3);
+      const [first, second, statement] = triples;
+      assert.equal(first.o.blankNodeKind, 'unlabeled');
+      assert.equal(second.o.blankNodeKind, 'unlabeled');
+      assert.equal(statement.o.label, '_:b1');
+      assert.equal(first.o.label, second.s.label);
+      assert.equal(second.o.label, statement.s.label);
+      assert.equal(new Set([first.o.label, second.o.label, statement.o.label]).size, 3);
+    },
+  },
+  {
+    name: '260 syntax: inverse markers and hyphen-leading IRI references are distinct',
+    run() {
+      const baseIri = 'https://w3c.github.io/N3/tests/N3Tests/new_syntax/inverted_properties.n3';
+      const iri = (name) => new URL(name, baseIri).href;
+      for (const [predicate, expected] of [
+        ['<-<-p>', ['-o', '-p', '-s']],
+        ['<- <-p>', ['-o', '-p', '-s']],
+        ['<-p>', ['-s', '-p', '-o']],
+        ['<-:p', ['-o', '#p', '-s']],
+        ['<- :p', ['-o', '#p', '-s']],
+      ]) {
+        const { triples } = parseN3Text(`@prefix : <#> .\n<-s> ${predicate} <-o>.`, { baseIri });
+        assert.deepEqual(triples.map(({ s, p, o }) => [s.value, p.value, o.value]), [expected.map(iri)]);
+      }
+      for (const invalid of ['<bad iri>', '<bad<iri>']) {
+        assert.throws(() => parseN3Text(`<-s> ${invalid} <-o>.`, { baseIri }), { name: 'N3SyntaxError' });
+      }
+    },
+  },
+  {
     name: 'API empty input returns empty output',
     opt: { proofComments: false },
     input: '',

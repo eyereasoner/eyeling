@@ -13919,7 +13919,7 @@ module.exports = { makeExplain };
 
 'use strict';
 
-const { N3SyntaxError, decodeN3StringEscapes } = require('./lexer');
+const { N3SyntaxError, decodeN3StringEscapes, isForbiddenIriRefChar } = require('./lexer');
 const {
   RDF_NS,
   LOG_NS,
@@ -14006,6 +14006,7 @@ function readIriRef(s, i) {
       continue;
     }
     if (ch === '>') return { raw: s.slice(i + 1, j), end: j + 1 };
+    if (ch.charCodeAt(0) <= 0x20 || isForbiddenIriRefChar(ch)) return null;
     j += 1;
   }
   throw new N3SyntaxError('Unterminated IRI <...>', i);
@@ -14056,6 +14057,8 @@ function readToken(s, i) {
   while (i < s.length) {
     const ch = s[i];
     if (/\s/.test(ch) || ch === '.' || ch === ',' || ch === ';' || ch === '[' || ch === ']' || ch === '{' || ch === '}' || ch === '(' || ch === ')') break;
+    // Let the lexer handle compact paths, adjacent IRIREFs, and local escapes.
+    if (ch === '!' || ch === '^' || ch === '<' || ch === '\\') return null;
     i += 1;
   }
   if (i === start) return null;
@@ -14077,8 +14080,9 @@ function expandQNameToken(token, prefixes, usedPrefixes) {
 
 function parseIriOrQName(s, i, prefixes, usedPrefixes) {
   i = skipWs(s, i);
-  const iri = readIriRef(s, i);
-  if (iri) {
+  if (s[i] === '<') {
+    const iri = readIriRef(s, i);
+    if (!iri) return null;
     return { term: internIri(maybeDecodeIriRef(iri.raw, i, prefixes)), end: iri.end };
   }
   const tok = readToken(s, i);
@@ -15759,6 +15763,7 @@ function lex(inputText, opts = {}) {
   function readIdentText(startOffsetForErrors) {
     const start = i;
     let out = null;
+    let firstColon;
 
     function appendRawUntilHere() {
       if (out === null) out = [sliceChars(start, i)];
@@ -15789,27 +15794,19 @@ function lex(inputText, opts = {}) {
         continue;
       }
 
-      // Dot is allowed inside PN_LOCAL, but not at the end.
+      // A run of dots belongs to the name only if another name character follows.
       if (cc === '.') {
-        const next = peek(1);
-        if (next === null) break;
-        const ncode = next.charCodeAt(0);
-        if (
-          next === '%' ||
-          next === '\\' ||
-          ncode === 58 ||
-          ncode === 95 ||
-          ncode === 45 ||
-          (ncode >= 48 && ncode <= 57) ||
-          (ncode >= 65 && ncode <= 90) ||
-          (ncode >= 97 && ncode <= 122) ||
-          isIdentChar(next)
-        ) {
-          if (out !== null) out.push('.');
-          i++;
-          continue;
+        if (chars[i - 1] === ':') {
+          firstColon ??= chars.indexOf(':', start);
+          if (i === firstColon + 1) break; // PN_LOCAL cannot start with a raw dot.
         }
-        break;
+        let end = i + 1;
+        while (chars[end] === '.') end++;
+        const next = chars[end];
+        if (next !== '%' && next !== '\\' && !isIdentChar(next)) break;
+        if (out !== null) out.push(sliceChars(i, end));
+        i = end;
+        continue;
       }
 
       // Percent escape: %HH
@@ -15890,25 +15887,25 @@ function lex(inputText, opts = {}) {
         i += 2;
         continue;
       }
-      // N3 predicate inversion: "<-" (swap subject/object for this predicate)
-      if (peek(1) === '-') {
-        tokens.push(new Token('OpPredInvert', null, i));
-        i += 2;
-        continue;
-      }
-      // Otherwise IRIREF <...>
       const start = i;
+      const canInvert = peek(1) === '-';
       i++; // skip '<'
-      const iriChars = [];
       while (i < n && chars[i] !== '>') {
-        iriChars.push(chars[i]);
+        const cc = chars[i];
+        if (canInvert && (cc.charCodeAt(0) <= 0x20 || (cc !== '\\' && isForbiddenIriRefChar(cc)))) break;
         i++;
       }
-      if (i >= n || chars[i] !== '>') {
+      if (chars[i] !== '>') {
+        // A complete IRIREF such as <-p> takes precedence over the shorter <- token.
+        if (canInvert) {
+          tokens.push(new Token('OpPredInvert', null, start));
+          i = start + 2;
+          continue;
+        }
         throw new N3SyntaxError('Unterminated IRI <...>', start);
       }
+      const iri = decodeIriRefEscapes(sliceChars(start + 1, i), start);
       i++; // skip '>'
-      const iri = decodeIriRefEscapes(iriChars.join(''), start);
       tokens.push(new Token('IriRef', iri, start));
       continue;
     }
@@ -16335,7 +16332,7 @@ function lex(inputText, opts = {}) {
   return tokens;
 }
 
-module.exports = { Token, N3SyntaxError, lex, normalizeRdfCompatibility, decodeN3StringEscapes };
+module.exports = { Token, N3SyntaxError, lex, normalizeRdfCompatibility, decodeN3StringEscapes, isForbiddenIriRefChar };
 
   };
   __modules["lib/multisource.js"] = function(require, module, exports){
@@ -16815,8 +16812,9 @@ class Parser {
     this.pos = 0;
     this.prefixes = PrefixEnv.newDefault();
     this.blankCounter = 0;
+    this.sourceBlankLabels = null;
     // Helper triples that must be emitted *before* the triple that consumes them.
-    // Used primarily for N3 path expansion (e.g. :a :p/:q :b .).
+    // Used primarily for N3 path expansion (e.g. :a!:p :q :b .).
     this.pendingTriples = [];
 
     // Helper triples that should be emitted *after* the triple that references
@@ -17095,6 +17093,22 @@ class Parser {
     this.prefixes.setBase(iri);
   }
 
+  freshPathBlank() {
+    // Source labels can occur after the path that introduces a blank node.
+    if (this.sourceBlankLabels === null) {
+      this.sourceBlankLabels = new Set();
+      for (const tok of this.toks) {
+        if (tok.typ === 'Ident' && tok.value.startsWith('_:')) this.sourceBlankLabels.add(tok.value);
+      }
+    }
+
+    let label;
+    do {
+      label = `_:b${++this.blankCounter}`;
+    } while (this.sourceBlankLabels.has(label));
+    return new Blank(label, 'unlabeled');
+  }
+
   parseTerm() {
     let t = this.parsePathItem();
 
@@ -17102,8 +17116,7 @@ class Parser {
       const dir = this.next().typ; // OpPathFwd | OpPathRev
       const pred = this.parsePathItem();
 
-      this.blankCounter += 1;
-      const bn = new Blank(`_:b${this.blankCounter}`, 'unlabeled');
+      const bn = this.freshPathBlank();
 
       this.pendingTriples.push(dir === 'OpPathFwd' ? new Triple(t, pred, bn) : new Triple(bn, pred, t));
 
