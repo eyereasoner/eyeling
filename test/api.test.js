@@ -4162,6 +4162,28 @@ a..b:s :p :o\..
     },
   },
   {
+    name: '261 a stored rule has its own variable when read by a rule using that name',
+    opt: { proofComments: false },
+    input: `
+@prefix log: <http://www.w3.org/2000/10/swap/log#> .
+@prefix : <http://example.org/ns#> .
+:reading :rule { { ?x a :Cat } => { ?x a :Animal } }.
+{
+  :reading :rule ?x .
+  ( { :Koko a :Cat } ?x ) log:conjunction ?all.
+  ?all log:conclusion ?result.
+  ?result log:includes { :Koko a :Animal }.
+}
+=>
+{
+  :passed :my :test.
+}.
+    `,
+    check(out) {
+      mustMatch(out, /:passed :my :test \./);
+    },
+  },
+  {
     name: 'API empty input returns empty output',
     opt: { proofComments: false },
     input: '',

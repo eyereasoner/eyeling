@@ -207,6 +207,12 @@ Built-ins are predicates implemented by the engine. Examples include:
 
 Built-ins are used in rule bodies to test conditions, bind variables, inspect formulas, format strings, work with lists, perform numeric operations, or dereference content.
 
+A rule stored in a quoted fact can use the same variable spelling as the
+rule that reads it. For example, `?x` can stand for a cat inside the stored
+rule and for the entire formula in the rule that calls `log:conclusion`.
+If the fact also uses `?x` outside the stored rule, those occurrences share
+the fact's binding.
+
 ### Query output
 
 Eyeling supports `log:query` as an output-selection mechanism. A program can derive a full closure internally and emit only the results selected by query-style rules.
